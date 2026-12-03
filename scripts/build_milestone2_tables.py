@@ -474,33 +474,51 @@ class VersionParser:
         return self.nodes
 
 
+_BIB_START_RE = re.compile(r"@([a-zA-Z]+)\s*([({])")
+_BIB_NEXT_ENTRY_RE = re.compile(r"\n\s*@[a-zA-Z]+\s*[({]")
+_BIB_FIELD_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9_-]*)\s*=\s*")
+
+
 def parse_bibtex_file(path: Path) -> List[Dict[str, Any]]:
     text = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
     entries = []
-    start_re = re.compile(r"@([a-zA-Z]+)\s*([({])")
-    for match in start_re.finditer(text):
-        kind = match.group(1).lower()
-        if kind in {"comment", "preamble", "string"}:
+    cursor = 0
+    for match in _BIB_START_RE.finditer(text):
+        if match.start() < cursor:
             continue
+        kind = match.group(1).lower()
         opening = match.group(2)
         closing = "}" if opening == "{" else ")"
+        next_entry = _BIB_NEXT_ENTRY_RE.search(text, match.end())
+        hard_limit = next_entry.start() if next_entry else len(text)
         depth = 1
         quote = False
         escaped = False
         end = match.end()
         while end < len(text) and depth:
+            if end >= hard_limit and (quote or depth <= 1):
+                end = hard_limit
+                break
             ch = text[end]
-            if ch == '"' and not escaped:
+            if ch == '"' and not escaped and (quote or depth == 1):
                 quote = not quote
-            elif not quote and ch == opening and not escaped:
+            elif not quote and ch == "{" and not escaped:
                 depth += 1
-            elif not quote and ch == closing and not escaped:
+            elif not quote and ch == "}" and not escaped and opening == "{":
+                depth -= 1
+            elif not quote and ch == "}" and not escaped and depth > 1:
+                depth -= 1
+            elif not quote and ch == closing and not escaped and depth == 1:
                 depth -= 1
             escaped = ch == "\\" and not escaped
             if ch != "\\":
                 escaped = False
             end += 1
-        body = text[match.end() : max(match.end(), end - 1)]
+        cursor = end
+        if kind in {"comment", "preamble", "string"}:
+            continue
+        body_end = end - 1 if depth == 0 else end
+        body = text[match.end() : max(match.end(), body_end)]
         comma = _top_level_comma(body)
         if comma < 0:
             continue
@@ -515,13 +533,13 @@ def _top_level_comma(text: str) -> int:
     quote = False
     escaped = False
     for i, ch in enumerate(text):
-        if ch == '"' and not escaped:
+        if ch == '"' and not escaped and (quote or depth == 0):
             quote = not quote
         elif not quote and ch == "{":
             depth += 1
         elif not quote and ch == "}":
             depth = max(0, depth - 1)
-        elif ch == "," and depth == 0:
+        elif not quote and ch == "," and depth == 0:
             return i
         escaped = ch == "\\" and not escaped
         if ch != "\\":
@@ -532,14 +550,15 @@ def _top_level_comma(text: str) -> int:
 def _parse_bib_fields(text: str) -> Dict[str, str]:
     fields: Dict[str, str] = {}
     i = 0
-    while i < len(text):
-        while i < len(text) and (text[i].isspace() or text[i] == ","):
+    n = len(text)
+    while i < n:
+        while i < n and (text[i].isspace() or text[i] == ","):
             i += 1
-        m = re.match(r"([a-zA-Z][a-zA-Z0-9_-]*)\s*=\s*", text[i:])
+        m = _BIB_FIELD_RE.match(text, i)
         if not m:
             break
         key = m.group(1).lower()
-        i += m.end()
+        i = m.end()
         parts = []
         while i < len(text):
             while i < len(text) and text[i].isspace():
